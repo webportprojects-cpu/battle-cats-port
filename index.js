@@ -4469,7 +4469,10 @@ var PThread = {
     }
   },
   initMainThread() {
-    var pthreadPoolSize = 64;
+    /* The pool is every worker that can ever host a thread. The build asked for 64, which on a Chromebook means 64
+     * wasm instantiations at start-up and 64 idle workers' worth of memory for the two threads the game starts.
+     * Size it to the machine instead: never more than 8, and at least 4 so a busy scene can still get a thread. */
+    var pthreadPoolSize = Math.min(8, Math.max(4, (globalThis.navigator && globalThis.navigator.hardwareConcurrency || 4) - 1));
     // Start loading up the Worker pool, if requested.
     while (pthreadPoolSize--) {
       PThread.allocateUnusedWorker();

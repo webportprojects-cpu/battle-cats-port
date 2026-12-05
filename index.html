@@ -74,7 +74,7 @@
 <div id="wrap">
   <div id="stage">
     <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
-    <a id="ar-credit" href="https://wasm.rip" target="_blank" rel="noopener">Port by Larpman · wasm.rip</a>
+    <a id="ar-credit" href="https://wasm.rip" target="_blank" rel="noopener">Port by Larpman (Fixed by zShEnZeNz) · wasm.rip</a>
   </div>
   <pre id="log"></pre>
   <script>/* the log panel is hidden; add ?log=1 to the URL to show it */ if (!/[?&]log=1/.test(location.search)) document.getElementById('log').style.display = 'none';</script>
@@ -124,11 +124,14 @@
   var canvas = document.getElementById('canvas');
   /* the log is also kept in localStorage: if the tab freezes and has to be closed, the next load shows it */
   var KEY = 'androidrecomp-log';
+  /* serve_game.py answers the page with arecomp_server=1: it is the only host that can proxy the game's network
+     requests (/proxy) and take its log (/page-log), so those two are only used when the cookie says so. */
+  var LAUNCHER = /(^|;)\s*arecomp_server=1/.test(document.cookie || '');
   /* A copy of the log goes to the local server (serve_game.py POST /page-log -> page_log.txt beside it): a crash
    * inside the wasm worker cannot be read from outside the tab, and this is what makes the reason available after
    * the fact. The previous run's log is sent once at start-up, so a tab that had to be closed still leaves its
    * last lines on disk. */
-  function pushLog(reason, text) {
+  function pushLog(reason, text) { if (!LAUNCHER) return;   /* a static host has no /page-log: posting to it only adds 404 noise to the console */
     try {
       if (!text) return;
       var body = String(text).slice(-120000), url = '/page-log?reason=' + encodeURIComponent(reason);
@@ -152,7 +155,7 @@
   var logLines = logEl.textContent ? logEl.textContent.replace(/\n$/, '').split('\n') : [];
   /* complete copy of this run's log, for diagnosing boot without losing the first lines to DOM_CAP */
   window.__allLogLines = [];
-  var pending = [], saveTimer = 0;
+  var pending = [], saveTimer = 0, flushTimer = 0;
   var domChars = logEl.textContent.length, DOM_CAP = 16000;
   function addLog(t) {
     String(t).split('\n').forEach(function (line) { if (line) {
@@ -160,13 +163,13 @@
       var all = window.__allLogLines; if (all) { all.push(line); if (all.length > 200000) all.splice(0, 50000); }
     } });
     if (logLines.length > 600) logLines.splice(0, logLines.length - 600);
-    flushLog();                 /* appending a node is cheap; rewriting the whole element is not */
+    if (!flushTimer) flushTimer = setTimeout(flushLog, 250);   /* one DOM write per 250 ms, not one per line */
     if (!saveTimer) saveTimer = setTimeout(function () {
       saveTimer = 0;
       try { localStorage.setItem(KEY, logLines.slice(-400).join('\n')); } catch (e) {}
     }, 2000);
   }
-  function flushLog() {
+  function flushLog() { flushTimer = 0; if (logEl.style.display === 'none') { pending.length = 0; return; }   /* a hidden panel needs no DOM at all (the log is kept in logLines for crash() and the next load) */
     if (!pending.length) return;
     var chunk = pending.join('\n') + '\n', node = document.createTextNode(chunk);
     pending.length = 0;
@@ -193,7 +196,11 @@
       canvas.style.width = Math.max(1, Math.floor(ax * s)) + 'px';
       canvas.style.height = Math.max(1, Math.floor(ay * s)) + 'px';
     }
-    var r = window.devicePixelRatio || 1;
+    /* The guest draws at canvas pixels x the device pixel ratio. On a 1.5-2x panel (most Chromebooks) that is 2-4
+       times the pixels of a 16:9 surface nobody can see at this size, so the default caps the ratio at 1.5;
+       ?scale=0.75 or ?scale=1 lowers it further, ?scale=2 renders at full density. */
+    var qs = /[?&]scale=([0-9.]+)/.exec(location.search);
+    var r = qs ? Math.min(2, Math.max(0.4, parseFloat(qs[1]) || 1)) : Math.min(window.devicePixelRatio || 1, 1.5);
     cssW = canvas.clientWidth; cssH = canvas.clientHeight;
     pxW = Math.max(1, Math.round(cssW * r)); pxH = Math.max(1, Math.round(cssH * r));
     try { canvas.width = pxW; canvas.height = pxH; } catch (e) {}   /* throws once transferred to OffscreenCanvas */
@@ -261,11 +268,17 @@
     Module._arecomp_http_event(kind, h, code, s === null ? 0 : toC(s), 0, 0, 0, flag);
   }
   function toProxy(u) { var m = /^https?:\/\/([^\/?#]+)(.*)$/i.exec(u); return m ? '/wv/' + m[1].toLowerCase() + (m[2] || '/') : null; }
+  /* every frame load asks for the page under a fresh URL: a browser copy cached before the server learned to
+     rewrite the page's ponos-api:// jumps would keep the dead jump alive (fromProxy removes __r again, so the
+     game still sees the URL it asked for) */
+  function withBust(p) { return p + (p.indexOf('?') < 0 ? '?' : '&') + '__r=' + Date.now(); }
   function fromProxy(u) {
     try { var x = new URL(u, location.href);
       if (x.origin === location.origin && x.pathname.indexOf('/wv-api/') === 0) return decodeURI(x.pathname.slice(8)) + x.search + x.hash;
       if (x.origin === location.origin && x.pathname.indexOf('/wv/') === 0) {
-      var r = x.pathname.slice(4), k = r.indexOf('/'); return 'https://' + (k < 0 ? r : r.slice(0, k)) + (k < 0 ? '/' : r.slice(k)) + x.search + x.hash; } } catch (e) {}
+      var r = x.pathname.slice(4), k = r.indexOf('/');
+      var q = x.search.replace(/([?&])__r=[^&]*/, '$1').replace(/\?&/, '?').replace(/[?&]$/, '');
+      return 'https://' + (k < 0 ? r : r.slice(0, k)) + (k < 0 ? '/' : r.slice(k)) + q + x.hash; } } catch (e) {}
     return u;
   }
   function viewPlace(v) {
@@ -304,7 +317,7 @@
     var w = filterWait[id]; delete filterWait[id];
     var v = views[h]; if (!w || !v || handled || w.api) return;
     var p = toProxy(w.url);
-    if (p) { v.pending = w.url; v.el.src = p; } else addLog('[webview] #' + h + ' cannot open ' + w.url.slice(0, 160));
+    if (p) { v.pending = w.url; v.el.src = withBust(p); } else addLog('[webview] #' + h + ' cannot open ' + w.url.slice(0, 160));
   };
   window.arecompView = function (op, h, n, s) {
     var v = views[h];
@@ -320,7 +333,7 @@
     if (op === 'url') {
       var p = toProxy(s || '');
       if (!p) { addLog('[webview] #' + h + ' cannot open ' + String(s).slice(0, 160)); wvPost(5, h, 0, s || '', 1); return; }
-      v.pending = s; v.el.src = p;
+      v.pending = s; v.el.src = withBust(p);
     } else if (op === 'visible') { v.el.style.display = n[0] ? 'block' : 'none'; viewPlace(v); }
     else if (op === 'resize') { v.r = [n[0], n[1], n[2], n[3]]; viewPlace(v); }
     else if (op === 'reload') { try { v.el.contentWindow.location.reload(); } catch (e) {} }
@@ -1046,7 +1059,11 @@
      * passes. Contents are empty: a .list is a valid 0-entry list, everything else reads as nothing. In-memory
      * nodes that only claim the size, so 789 MB is not allocated. Off unless the URL asks for it. */
     arecompBeforeStart: function () {
-      if (/[?&]online=1/.test(location.search) && Module._arecomp_set_online) Module._arecomp_set_online(1);
+      /* the game needs the network for its first-run asset download. ?online=1 forces it on and ?online=0 off; the
+         serve_game.py launcher sets the arecomp_server cookie because it also serves the /proxy those requests need
+         (a static host cannot, so there the game stays offline instead of failing every request). */
+      if (/[?&]online=1/.test(location.search) || (LAUNCHER && !/[?&]online=0/.test(location.search)))
+        if (Module._arecomp_set_online) Module._arecomp_set_online(1);
       if (/[?&]stubserver=1/.test(location.search)) stubServerFiles();
       /* the language is decided in one place, runtime/src/shim_jni.c (lang_forced): ?lang= or the F9 menu's saved
        * choice, over the stored preference. It is deliberately not rewritten here as well. */
