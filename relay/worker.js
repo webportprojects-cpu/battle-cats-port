@@ -1,0 +1,146 @@
+/* relay/worker.js - the static-host relay for this port.
+
+GitHub Pages (and any other static host) can serve the files but cannot do the two things index.html asks a server
+for, because it runs no code:
+
+  /proxy?url=...   the game's own network traffic (first-run asset download, online features). The game's servers
+                   send no CORS headers, so the page cannot call them directly.
+  /wv/<host>/...   the game's in-game web pages (WebView), so the overlay can look inside them; and /wv-api/, the
+                   page a ponos-api:// jump lands on, which tells the game about it.
+
+Both routes answer with the same shapes serve_game.py produces, so index.html needs only a base URL (see its
+window.ARECOMP_RELAY). Deploy this file anywhere that runs a Worker fetch handler; nothing else is needed.
+*/
+
+const API_SCHEME = 'ponos-api://';
+const API_PATH = '/wv-api/';
+
+const BASE_CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': '*',
+  'Access-Control-Expose-Headers': 'X-Proxy-Status, X-Proxy-Headers, X-Proxy-Error',
+  'Access-Control-Max-Age': '86400',
+};
+/* the page is cross-origin isolated (COOP/COEP), so everything it embeds has to opt in */
+const RESOURCE = { 'Cross-Origin-Resource-Policy': 'cross-origin' };
+const DOCUMENT = {
+  'Cross-Origin-Resource-Policy': 'cross-origin',
+  'Cross-Origin-Embedder-Policy': 'require-corp',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+};
+/* a request the browser shaped must not drag its own connection headers along (same list as serve_game.py) */
+const DROP = new Set(['host', 'connection', 'content-length', 'accept-encoding', 'origin', 'referer',
+                      'sec-fetch-mode', 'sec-fetch-site', 'sec-fetch-dest',
+                      'x-proxy-method', 'x-proxy-headers']);
+const SCRIPT_SRC = /(<script\b[^>]*\bsrc=["'])([^"']+)(["'])/gi;
+
+function cors(extra) {
+  return Object.assign({}, BASE_CORS, RESOURCE, extra || {});
+}
+
+/* a WebView page's jump to the app's own scheme becomes a load of /wv-api/, which reports it to the game (Chrome
+   silently drops a custom scheme inside a frame). Script URLs get a new query so a copy the browser cached before
+   this rewrite cannot keep the dead jump alive. */
+function rewritePage(text) {
+  text = text.split(API_SCHEME).join(API_PATH + API_SCHEME);
+  return text.replace(SCRIPT_SRC, (match, before, src, after) => {
+    if (/^(data:|javascript:|#)/i.test(src) || src.indexOf('?') >= 0) return match;
+    return before + src + '?wv=1' + after;
+  });
+}
+
+/* ---- /proxy?url=...: the game's network traffic, with the answer's status and headers in X-Proxy-* -------------- */
+async function proxy(url, request) {
+  const target = url.searchParams.get('url');
+  if (!target) return new Response('missing url', { status: 400, headers: cors() });
+
+  let headers = {};
+  const raw = request.headers.get('X-Proxy-Headers');
+  if (raw) {
+    try { headers = JSON.parse(decodeURIComponent(raw)); } catch (e) { headers = {}; }
+  }
+  if (!headers || typeof headers !== 'object') headers = {};
+  const clean = {};
+  for (const name in headers) {
+    if (DROP.has(String(name).toLowerCase())) continue;
+    clean[name] = String(headers[name]);
+  }
+
+  const method = (request.headers.get('X-Proxy-Method') || request.method || 'GET').toUpperCase();
+  let body;
+  if (method !== 'GET' && method !== 'HEAD') {
+    const bytes = await request.arrayBuffer();
+    if (bytes && bytes.byteLength) body = bytes;
+  }
+
+  try {
+    const answer = await fetch(target, { method, headers: clean, body, redirect: 'manual' });
+    const seen = {};
+    answer.headers.forEach((value, name) => { seen[name] = value; });
+    return new Response(answer.body, {
+      status: 200,   // the real status travels in X-Proxy-Status; the page maps it back for the game
+      headers: cors({
+        'X-Proxy-Status': String(answer.status),
+        'X-Proxy-Headers': encodeURIComponent(JSON.stringify(seen)),
+        'Content-Type': answer.headers.get('content-type') || 'application/octet-stream',
+        'Cache-Control': 'no-store',
+      }),
+    });
+  } catch (e) {
+    // the page turns X-Proxy-Status 0 into a failed request for the game
+    return new Response('', {
+      status: 200,
+      headers: cors({ 'X-Proxy-Status': '0', 'X-Proxy-Error': String((e && e.message) || e).slice(0, 300) }),
+    });
+  }
+}
+
+/* ---- /wv/<host>/<path>: an in-game web page, served from here so the overlay can look inside it ---------------- */
+async function webview(url) {
+  const rest = url.pathname.slice('/wv/'.length);
+  const slash = rest.indexOf('/');
+  const host = slash < 0 ? rest : rest.slice(0, slash);
+  if (!host) return new Response('no host', { status: 404, headers: cors() });
+  const target = 'https://' + host + (slash < 0 ? '/' : rest.slice(slash)) + url.search;
+
+  let answer;
+  try { answer = await fetch(target, { redirect: 'follow' }); }
+  catch (e) { return new Response('cannot load ' + target, { status: 502, headers: cors() }); }
+
+  const type = (answer.headers.get('content-type') || '').toLowerCase();
+  const headers = cors(Object.assign({
+    'Content-Type': answer.headers.get('content-type') || 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+  }, DOCUMENT));
+  if (/html|javascript|ecmascript/.test(type)) {
+    return new Response(rewritePage(await answer.text()), { status: answer.status, headers });
+  }
+  return new Response(answer.body, { status: answer.status, headers });
+}
+
+/* ---- /wv-api/<the ponos-api:// url>: tell the game, then step back so the frame shows the page it was on ------ */
+function apiPage(url) {
+  const html = '<!doctype html><meta charset="utf-8"><title></title><script>\n' +
+    'var u = location.pathname.slice(' + API_PATH.length + ') + location.search + location.hash;\n' +
+    "try { parent.postMessage({ arecompApi: u }, '*'); } catch (e) {}\n" +
+    'setTimeout(function () { try { history.back(); } catch (e) {} }, 60);\n' +
+    '<' + '/script>';
+  return new Response(html, {
+    status: 200,
+    headers: cors(Object.assign({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+                                DOCUMENT)),
+  });
+}
+
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors() });
+    if (url.pathname === '/proxy' || url.pathname === '/proxy/') return proxy(url, request);
+    if (url.pathname.indexOf(API_PATH) === 0) return apiPage(url);
+    if (url.pathname.indexOf('/wv/') === 0) return webview(url);
+    return new Response('battle-cats-port relay: /proxy?url=... and /wv/<host>/<path>\n',
+                        { status: 200, headers: cors({ 'Content-Type': 'text/plain; charset=utf-8' }) });
+  },
+};

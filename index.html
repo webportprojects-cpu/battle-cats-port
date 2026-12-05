@@ -127,6 +127,16 @@
   /* serve_game.py answers the page with arecomp_server=1: it is the only host that can proxy the game's network
      requests (/proxy) and take its log (/page-log), so those two are only used when the cookie says so. */
   var LAUNCHER = /(^|;)\s*arecomp_server=1/.test(document.cookie || '');
+  /* A static host (GitHub Pages and the like) runs no code: it has no /proxy for the game's network traffic and no
+     /wv/ for its in-game pages. relay/worker.js in this repo does both; put its URL here (or pass ?relay=<url>) and
+     the static host works like the launcher. Empty means "this host can do neither". */
+  window.ARECOMP_RELAY = window.ARECOMP_RELAY || 'https://battle-cats-relay-jinhbs-preview.freebuff.site';
+  /* the launcher serves /proxy and /wv/ itself, so it never needs the relay */
+  var RELAY = LAUNCHER ? '' : (function () {
+    var q = /[?&]relay=([^&]+)/.exec(location.search);
+    return String((q ? decodeURIComponent(q[1]) : window.ARECOMP_RELAY) || '').replace(/\/+$/, '');
+  })();
+  var PROXY = LAUNCHER ? '/proxy?url=' : (RELAY ? RELAY + '/proxy?url=' : '');
   /* A copy of the log goes to the local server (serve_game.py POST /page-log -> page_log.txt beside it): a crash
    * inside the wasm worker cannot be read from outside the tab, and this is what makes the reason available after
    * the fact. The previous run's log is sent once at start-up, so a tab that had to be closed still leaves its
@@ -267,16 +277,19 @@
     if (!Module._arecomp_http_event) return;
     Module._arecomp_http_event(kind, h, code, s === null ? 0 : toC(s), 0, 0, 0, flag);
   }
-  function toProxy(u) { var m = /^https?:\/\/([^\/?#]+)(.*)$/i.exec(u); return m ? '/wv/' + m[1].toLowerCase() + (m[2] || '/') : null; }
+  function wvBase() { return RELAY ? RELAY + '/wv/' : '/wv/'; }
+  function apiBase() { return RELAY ? RELAY + '/wv-api/' : '/wv-api/'; }
+  function toProxy(u) { var m = /^https?:\/\/([^\/?#]+)(.*)$/i.exec(u); return m ? wvBase() + m[1].toLowerCase() + (m[2] || '/') : null; }
   /* every frame load asks for the page under a fresh URL: a browser copy cached before the server learned to
      rewrite the page's ponos-api:// jumps would keep the dead jump alive (fromProxy removes __r again, so the
      game still sees the URL it asked for) */
   function withBust(p) { return p + (p.indexOf('?') < 0 ? '?' : '&') + '__r=' + Date.now(); }
   function fromProxy(u) {
-    try { var x = new URL(u, location.href);
-      if (x.origin === location.origin && x.pathname.indexOf('/wv-api/') === 0) return decodeURI(x.pathname.slice(8)) + x.search + x.hash;
-      if (x.origin === location.origin && x.pathname.indexOf('/wv/') === 0) {
-      var r = x.pathname.slice(4), k = r.indexOf('/');
+    try { var x = new URL(u, location.href), wb = new URL(wvBase(), location.href), ab = new URL(apiBase(), location.href);
+      if (x.origin === ab.origin && x.pathname.indexOf(ab.pathname) === 0)
+        return decodeURI(x.pathname.slice(ab.pathname.length)) + x.search + x.hash;
+      if (x.origin === wb.origin && x.pathname.indexOf(wb.pathname) === 0) {
+      var r = x.pathname.slice(wb.pathname.length), k = r.indexOf('/');
       var q = x.search.replace(/([?&])__r=[^&]*/, '$1').replace(/\?&/, '?').replace(/[?&]$/, '');
       return 'https://' + (k < 0 ? r : r.slice(0, k)) + (k < 0 ? '/' : r.slice(k)) + q + x.hash; } } catch (e) {}
     return u;
@@ -313,6 +326,17 @@
       wvPost(7, h, id, abs, 0);
     }, true);
   }
+  /* A relayed page (a cross-origin frame) cannot be read from here, so its ponos-api:// jump arrives as a message
+   * from the small /wv-api/ page instead (see relay/worker.js) and is offered to the game exactly as viewHook does. */
+  window.addEventListener('message', function (e) {
+    var d = e.data;
+    if (!d || typeof d !== 'object' || typeof d.arecompApi !== 'string') return;
+    for (var h in views) {
+      if (views[h].el.contentWindow !== e.source) continue;
+      wvPost(7, parseInt(h, 10) || 0, ++filterSeq, d.arecompApi, 0);
+      return;
+    }
+  });
   window.arecompViewFilterDone = function (h, id, handled) {
     var w = filterWait[id]; delete filterWait[id];
     var v = views[h]; if (!w || !v || handled || w.api) return;
@@ -1105,7 +1129,8 @@
                                  data ? toCBytes(data) : 0, data ? data.length : 0, flag);
     };
     try {
-      var r = await fetch('/proxy?url=' + encodeURIComponent(url), { method: 'POST', body: body || new Uint8Array(0),
+      if (!PROXY) throw new Error('no /proxy on this host and no relay set (window.ARECOMP_RELAY)');
+      var r = await fetch(PROXY + encodeURIComponent(url), { method: 'POST', body: body || new Uint8Array(0),
         headers: { 'X-Proxy-Method': method, 'X-Proxy-Headers': encodeURIComponent(hdrs) } });
       var code = Number(r.headers.get('X-Proxy-Status') || 0), rh = decodeURIComponent(r.headers.get('X-Proxy-Headers') || '%7B%7D');
       if (!code) throw new Error(r.headers.get('X-Proxy-Error') || ('proxy HTTP ' + r.status));
