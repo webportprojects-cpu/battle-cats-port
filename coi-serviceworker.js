@@ -23,7 +23,16 @@
             var req = e.request;
             /* a request the browser could only answer from cache for another origin: leave it alone */
             if (req.cache === 'only-if-cached' && req.mode !== 'same-origin') return;
-            e.respondWith(fetch(req).then(function (res) {
+            /* A static host fails a request now and then (GitHub Pages answers with edge errors while it publishes a
+             * deploy, which used to leave the tab on "Failed to fetch" instead of the page). A read is simply asked
+             * for again; anything that changes state is not repeated. */
+            var pull = function () {
+                return fetch(req).catch(function (err) {
+                    if (req.method !== 'GET' && req.method !== 'HEAD') throw err;
+                    return new Promise(function (go) { setTimeout(go, 400); }).then(function () { return fetch(req); });
+                });
+            };
+            e.respondWith(pull().then(function (res) {
                 if (res.status === 0) return res;   /* opaque (no-cors cross-origin): headers cannot be changed */
                 var h = new Headers(res.headers);
                 h.set('Cross-Origin-Opener-Policy', 'same-origin');

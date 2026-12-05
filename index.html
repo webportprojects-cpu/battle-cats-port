@@ -128,14 +128,9 @@
      requests (/proxy) and take its log (/page-log), so those two are only used when the cookie says so. */
   var LAUNCHER = /(^|;)\s*arecomp_server=1/.test(document.cookie || '');
   /* A static host (GitHub Pages and the like) runs no code: it has no /proxy for the game's network traffic and no
-     /wv/ for its in-game pages. relay/worker.js in this repo does both; put its URL here (or pass ?relay=<url>) and
-     the static host works like the launcher. Empty means "this host can do neither". */
-  window.ARECOMP_RELAY = window.ARECOMP_RELAY || 'https://battle-cats-relay-jinhbs-preview.freebuff.site';
-  /* the launcher serves /proxy and /wv/ itself, so it never needs the relay */
-  var RELAY = LAUNCHER ? '' : (function () {
-    var q = /[?&]relay=([^&]+)/.exec(location.search);
-    return String((q ? decodeURIComponent(q[1]) : window.ARECOMP_RELAY) || '').replace(/\/+$/, '');
-  })();
+     /wv/ for its in-game pages. relay/worker.js in this repo does both; this is its production deploy, and it is what
+     makes a static host work like the launcher. */
+  var RELAY = LAUNCHER ? '' : 'https://battle-cats-relay-jinhbs.freebuff.site';
   var PROXY = LAUNCHER ? '/proxy?url=' : (RELAY ? RELAY + '/proxy?url=' : '');
   /* A copy of the log goes to the local server (serve_game.py POST /page-log -> page_log.txt beside it): a crash
    * inside the wasm worker cannot be read from outside the tab, and this is what makes the reason available after
@@ -1083,10 +1078,11 @@
      * passes. Contents are empty: a .list is a valid 0-entry list, everything else reads as nothing. In-memory
      * nodes that only claim the size, so 789 MB is not allocated. Off unless the URL asks for it. */
     arecompBeforeStart: function () {
-      /* the game needs the network for its first-run asset download. ?online=1 forces it on and ?online=0 off; the
-         serve_game.py launcher sets the arecomp_server cookie because it also serves the /proxy those requests need
-         (a static host cannot, so there the game stays offline instead of failing every request). */
-      if (/[?&]online=1/.test(location.search) || (LAUNCHER && !/[?&]online=0/.test(location.search)))
+      /* the game needs the network for its first-run asset download. ?online=1 forces it on and ?online=0 off; online
+         is on by itself when the requests can be served, which is the serve_game.py launcher (arecomp_server cookie)
+         or any host with a relay set above (a static host with no relay stays offline instead of failing every
+         request). */
+      if (/[?&]online=1/.test(location.search) || ((LAUNCHER || RELAY) && !/[?&]online=0/.test(location.search)))
         if (Module._arecomp_set_online) Module._arecomp_set_online(1);
       if (/[?&]stubserver=1/.test(location.search)) stubServerFiles();
       /* the language is decided in one place, runtime/src/shim_jni.c (lang_forced): ?lang= or the F9 menu's saved
@@ -1129,7 +1125,6 @@
                                  data ? toCBytes(data) : 0, data ? data.length : 0, flag);
     };
     try {
-      if (!PROXY) throw new Error('no /proxy on this host and no relay set (window.ARECOMP_RELAY)');
       var r = await fetch(PROXY + encodeURIComponent(url), { method: 'POST', body: body || new Uint8Array(0),
         headers: { 'X-Proxy-Method': method, 'X-Proxy-Headers': encodeURIComponent(hdrs) } });
       var code = Number(r.headers.get('X-Proxy-Status') || 0), rh = decodeURIComponent(r.headers.get('X-Proxy-Headers') || '%7B%7D');
